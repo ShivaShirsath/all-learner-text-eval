@@ -15,49 +15,20 @@ english_phoneme = ["b","d","f","g","h","ʤ","k","l","m","n","p","r","s","t","v",
 anamoly_list = {}
 
 def denoise_with_rnnoise(audio_base64, content_type, padding_duration=0.1, time_stretch_factor=0.75):
+    """Base64 in, base64 out. Kept for compatibility; see denoise_audio_bytes."""
     try:
-        # Decode base64 to get the audio data
         try:
             audio_data = base64.b64decode(audio_base64)
         except base64.binascii.Error as e:
             raise ValueError(f"Invalid base64 string: {str(e)}")
 
-        audio_io = io.BytesIO(audio_data)
-        input_audio = audio_io.read()
-
-        # Path to the RNNoise model
-        model_path = "./audio_model/cb.rnnn"
-
-        # Create the ffmpeg filter chain
-        filter_chain = []
-        if content_type.lower() == 'word':
-            filter_chain.append(f'apad=pad_dur={padding_duration}')
-            filter_chain.append(f'apad=pad_dur={padding_duration}')
-        filter_chain.append(f'atempo={time_stretch_factor}')
-        filter_chain_str = ','.join(filter_chain)
-
-        # Apply the filters and denoise
-        try:
-            output, _ = (
-                ffmpeg
-                .input('pipe:', format='wav')
-                .output('pipe:', format='wav', af=f'{filter_chain_str},arnndn=m={model_path}')
-                .run(input=input_audio, capture_stdout=True, capture_stderr=True)
-            )
-        except ffmpeg.Error as e:
-            raise RuntimeError(f"Error during noise reduction with FFmpeg: {e.stderr.decode()}")
+        output = denoise_audio_bytes(audio_data, content_type, padding_duration, time_stretch_factor)
 
         # Convert the processed output back to base64
         try:
-            denoised_audio_base64 = base64.b64encode(output).decode('utf-8')
+            return base64.b64encode(output).decode('utf-8')
         except Exception as e:
             raise RuntimeError(f"Error encoding output to base64: {str(e)}")
-        
-        # Clear cache to free memory
-        del audio_data
-        del audio_io
-
-        return denoised_audio_base64
 
     except ValueError as e:
         print(f"Value error in denoise_with_rnnoise: {str(e)}")
@@ -68,6 +39,32 @@ def denoise_with_rnnoise(audio_base64, content_type, padding_duration=0.1, time_
     except Exception as e:
         print(f"Unexpected error in denoise_with_rnnoise: {str(e)}")
         raise
+
+def denoise_audio_bytes(input_audio, content_type, padding_duration=0.1, time_stretch_factor=0.75):
+    """WAV bytes in, denoised WAV bytes out (same ffmpeg filters as before,
+    without a base64 round trip)."""
+    # Path to the RNNoise model
+    model_path = "./audio_model/cb.rnnn"
+
+    # Create the ffmpeg filter chain
+    filter_chain = []
+    if content_type.lower() == 'word':
+        filter_chain.append(f'apad=pad_dur={padding_duration}')
+        filter_chain.append(f'apad=pad_dur={padding_duration}')
+    filter_chain.append(f'atempo={time_stretch_factor}')
+    filter_chain_str = ','.join(filter_chain)
+
+    # Apply the filters and denoise
+    try:
+        output, _ = (
+            ffmpeg
+            .input('pipe:', format='wav')
+            .output('pipe:', format='wav', af=f'{filter_chain_str},arnndn=m={model_path}')
+            .run(input=input_audio, capture_stdout=True, capture_stderr=True)
+        )
+    except ffmpeg.Error as e:
+        raise RuntimeError(f"Error during noise reduction with FFmpeg: {e.stderr.decode()}")
+    return output
 
 def convert_to_base64(audio_data, sample_rate):
     try:
@@ -201,6 +198,14 @@ def find_closest_match(target_word, input_string):
     
     return best_match, best_score
 
+@lru_cache(maxsize=50000)
+def to_ipa(text):
+    """Cached eng_to_ipa.convert(). Each uncached call opens a new SQLite
+    connection to the CMU dictionary, and it runs once per word on every
+    English /getTextMatrices call. Same input, same output."""
+    return p.convert(text)
+
+
 @lru_cache(maxsize=None)
 def split_into_phonemes(token):
     # Phoneme mapping for combined phonemes
@@ -273,10 +278,10 @@ def identify_missing_tokens(orig_text, resp_text):
     construct_text = []
     
     # Precompute phonemes for response words for quick lookup
-    resp_phonemes = {word: p.convert(word).replace('*', '') for word in resp_word_list}
+    resp_phonemes = {word: to_ipa(word).replace('*', '') for word in resp_word_list}
     for word in orig_word_list:
         # Precompute original word phonemes
-        p_word = p.convert(word)
+        p_word = to_ipa(word)
         
         # Find closest match based on precomputed phonemes to avoid redundant calculations
         closest_match, similarity_score = find_closest_match(word, resp_text)
@@ -337,10 +342,22 @@ def read_wave_bytes(wav_data: bytes):
     samples_float32 = samples_int16.astype(np.float32) / 32768.0
     return samples_float32, sample_rate
 
-def extract_pitch_praat(wav_data: bytes, pitch_floor=75, pitch_ceiling=500):
+def build_sound(wav_data: bytes) -> "parselmouth.Sound":
+    """Parse the WAV once; pass the result to both extract_* functions."""
+    samples, sr = read_wave_bytes(wav_data)
+    return parselmouth.Sound(samples, sr)
+
+
+def _as_sound(wav_or_sound):
+    if isinstance(wav_or_sound, parselmouth.Sound):
+        return wav_or_sound
+    return build_sound(wav_or_sound)
+
+
+def extract_pitch_praat(wav_data, pitch_floor=75, pitch_ceiling=500):
+    """wav_data: WAV bytes, or a parselmouth.Sound from build_sound()."""
     try:
-        samples, sr = read_wave_bytes(wav_data)
-        sound = parselmouth.Sound(samples, sr)
+        sound = _as_sound(wav_data)
         pitch = sound.to_pitch(pitch_floor=pitch_floor, pitch_ceiling=pitch_ceiling)
         pitch_values = pitch.selected_array['frequency']
         pitch_values = pitch_values[pitch_values != 0]
@@ -370,10 +387,10 @@ def classify_pitch(pitch_values):
         else:
             return "Exaggerated"
         
-def extract_intensity_praat(wav_data: bytes, intensity_threshold=30):
+def extract_intensity_praat(wav_data, intensity_threshold=30):
+    """wav_data: WAV bytes, or a parselmouth.Sound from build_sound()."""
     try:
-        samples, sr = read_wave_bytes(wav_data)
-        sound = parselmouth.Sound(samples, sr)
+        sound = _as_sound(wav_data)
         intensity_obj = sound.to_intensity()
         # intensity_obj.values has shape (1, n_frames).
         # Flatten to get a 1D array of intensities
@@ -499,6 +516,26 @@ def classify_smoothness(pause_count, avg_pause):
     else:
         return "Very Disfluent"
 
+def get_audio_duration(audio_bytes: bytes) -> float:
+    """Duration in seconds from the file header (no full decode). Equal to
+    len(samples) / sample_rate from sf.read(), which the WPM used before."""
+    info = sf.info(io.BytesIO(audio_bytes))
+    return info.frames / info.samplerate if info.samplerate else 0.0
+
+def wpm_from_duration(hypothesis_text: str, duration_seconds: float) -> float:
+    """Words in hypothesis per minute of audio (same formula as before)."""
+    duration_minutes = duration_seconds / 60.0 if duration_seconds > 0 else 0
+
+    #  Word count from hypothesis
+    word_count = len(hypothesis_text.strip().split()) if hypothesis_text.strip() else 0
+
+    #  WPM
+    if duration_minutes > 0 and word_count > 0:
+        wpm = word_count / duration_minutes
+    else:
+        wpm = 0.0
+    return np.round(wpm, 2)
+
 def calculate_wpm_from_audio(hypothesis_text: str, base64_audio: str) -> float:
 
     if not base64_audio:
@@ -513,17 +550,7 @@ def calculate_wpm_from_audio(hypothesis_text: str, base64_audio: str) -> float:
         #  Read with soundfile
         samples, sr = sf.read(audio_io, dtype="float32")
         duration_seconds = len(samples) / sr if sr else 0.0
-        duration_minutes = duration_seconds / 60.0 if duration_seconds > 0 else 0
-
-        #  Word count from hypothesis
-        word_count = len(hypothesis_text.strip().split()) if hypothesis_text.strip() else 0
-
-        #  WPM
-        if duration_minutes > 0 and word_count > 0:
-            wpm = word_count / duration_minutes
-        else:
-            wpm = 0.0
-        return np.round(wpm, 2)
+        return wpm_from_duration(hypothesis_text, duration_seconds)
     except Exception as e:
         print(f"Error calculating WPM: {str(e)}")
         return 0.0
