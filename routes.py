@@ -6,11 +6,10 @@ import os
 from fastapi import APIRouter, HTTPException, Depends
 import numpy as np
 from pydantic import BaseModel
-from utils import calculate_wpm_from_audio, classify_expression, classify_intensity, classify_rate, classify_smoothness, classify_tempo, denoise_with_rnnoise, extract_intensity_praat, get_error_arrays, get_pause_count, split_into_phonemes, processLP, extract_pitch_praat, classify_pitch, calculate_reading_complexity, get_score
+from utils import build_sound, calculate_wpm_from_audio, classify_expression, classify_intensity, classify_rate, classify_smoothness, classify_tempo, denoise_audio_bytes, extract_intensity_praat, get_audio_duration, get_error_arrays, get_pause_count, split_into_phonemes, processLP, extract_pitch_praat, classify_pitch, calculate_reading_complexity, get_score, to_ipa, wpm_from_duration
 from schemas import TextData, audioData, PhonemesRequest, PhonemesResponse, ErrorArraysResponse, AudioProcessingResponse, ReadingComplexityRequest, ReadingComplexityResponse
 from typing import List
 import jiwer
-import eng_to_ipa as p
 from starlette.concurrency import run_in_threadpool
 
 # Set up logging
@@ -119,18 +118,26 @@ def compute_errors(data: TextData):
         tempo_class = None
         rate_class = None
         pause_count = None
-        if data.base64_string and hypothesis.strip():
-            # Use your new utility function
-            tempo_wpm = calculate_wpm_from_audio(hypothesis, data.base64_string)
-            try:
-                import base64, io
-                audio_bytes = base64.b64decode(data.base64_string)
-                audio_io = io.BytesIO(audio_bytes)
-                p_count, avg_pause  = get_pause_count(audio_io)
-                pause_count = p_count
-            except Exception as e:
-                logger.error(f"Error processing pause count: {str(e)}")
-                pause_count = None
+        # The caller can send the duration and pause count that /audio_processing
+        # already returned for this audio instead of the audio itself: the
+        # values are the same, and the audio is not decoded or run through
+        # pause detection (an ffmpeg process) a second time.
+        audio_meta_sent = data.audio_duration_sec is not None and data.pause_count is not None
+        if (data.base64_string or audio_meta_sent) and hypothesis.strip():
+            if audio_meta_sent:
+                tempo_wpm = wpm_from_duration(hypothesis, data.audio_duration_sec)
+                pause_count = data.pause_count
+            else:
+                # Use your new utility function
+                tempo_wpm = calculate_wpm_from_audio(hypothesis, data.base64_string)
+                try:
+                    audio_bytes = base64.b64decode(data.base64_string)
+                    audio_io = io.BytesIO(audio_bytes)
+                    p_count, avg_pause  = get_pause_count(audio_io)
+                    pause_count = p_count
+                except Exception as e:
+                    logger.error(f"Error processing pause count: {str(e)}")
+                    pause_count = None
 
             # Determine if reference is a single word
             single_word = len(reference.split()) == 1
@@ -200,7 +207,7 @@ def get_phonemes(data: PhonemesRequest):
         if not data.text.strip():
             raise HTTPException(status_code=400, detail="Input text cannot be empty.")
 
-        phonemesList = split_into_phonemes(p.convert(data.text))
+        phonemesList = split_into_phonemes(to_ipa(data.text))
         return {"phonemes": phonemesList}
     except HTTPException as e:
         raise e
@@ -263,6 +270,12 @@ def _audio_processing(data: audioData):
             logger.error(f"Invalid base64 string: {str(e)}")
             raise HTTPException(status_code=400, detail=f"Invalid base64 string: {str(e)}")
 
+        audio_duration_sec = None
+        try:
+            audio_duration_sec = get_audio_duration(audio_bytes)
+        except Exception as e:
+            logger.error(f"Error reading audio duration: {str(e)}")
+
         pause_count = None
         avg_pause = None
         denoised_audio_base64 = ""
@@ -289,10 +302,12 @@ def _audio_processing(data: audioData):
             # IMPORTANT: Re-seek audio_io if used again, or re-decode audio because we've consumed it
             audio_io.seek(0)
 
+        # Audio used for prosody: denoised when enabled, else the original.
+        processed_bytes = audio_bytes
         if data.enableDenoiser:
             try:
-                denoised_audio_base64 = denoise_with_rnnoise(audio_data, data.contentType)
-                if denoised_audio_base64 is None:
+                processed_bytes = denoise_audio_bytes(audio_bytes, data.contentType)
+                if processed_bytes is None:
                     logger.error("Error during audio denoising")
                     raise HTTPException(status_code=500, detail="Error during audio denoising")
             except ValueError as e:
@@ -304,16 +319,23 @@ def _audio_processing(data: audioData):
             except Exception as e:
                 logger.error(f"Unexpected error in denoise_with_rnnoise: {str(e)}")
                 raise HTTPException(status_code=500, detail=f"Unexpected error in denoise_with_rnnoise: {str(e)}")
-        else:
-            # If denoiser is not enabled, just keep original audio
-            denoised_audio_base64 = audio_data    
-            
+
+        # Sending the processed audio back is optional: learner-ai does not use
+        # it and sends return_audio=false. Default (true) keeps the old response.
+        if data.return_audio:
+            if data.enableDenoiser:
+                denoised_audio_base64 = base64.b64encode(processed_bytes).decode('utf-8')
+            else:
+                # If denoiser is not enabled, just keep original audio
+                denoised_audio_base64 = audio_data
+
         if data.enable_prosody_fluency:
             try:
-                denoised_audio_bytes = base64.b64decode(denoised_audio_base64)
+                # Parse the WAV once for both pitch and intensity.
+                sound = build_sound(processed_bytes)
 
                 # If we need pitch (or expression requires pitch)
-                pitch_values = extract_pitch_praat(denoised_audio_bytes)
+                pitch_values = extract_pitch_praat(sound)
                 if pitch_values.size > 0:
                     pitch_classification = classify_pitch(pitch_values)
                     pitch_mean = float(np.round(np.mean(pitch_values), 2))
@@ -322,7 +344,7 @@ def _audio_processing(data: audioData):
                     pitch_classification = "N/A"
 
                 # If we need intensity (or expression requires intensity)
-                intensity_values = extract_intensity_praat(denoised_audio_bytes, intensity_threshold=30)
+                intensity_values = extract_intensity_praat(sound, intensity_threshold=30)
                 if intensity_values.size > 0:
                     intensity_classification = classify_intensity(intensity_values)
                     intensity_mean = float(np.round(np.mean(intensity_values), 2))
@@ -346,6 +368,7 @@ def _audio_processing(data: audioData):
             "intensity_mean": intensity_mean,
             "intensity_std": intensity_std,
             "expression_classification": expression_classification,
+            "audio_duration_sec": audio_duration_sec,
         }
     except HTTPException as e:
         raise e
